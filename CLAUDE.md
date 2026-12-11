@@ -28,3 +28,33 @@ I'm a student in CSSE 417 (Designing and Building AI Systems) at Rose-Hulman, wo
 - Read-only git commands (`status`, `diff`, `log`, `fetch`) are fine.
 - You may resolve merge conflicts by editing the conflicted files. If you start a merge yourself, use `git merge --no-commit` so a human makes the merge commit.
 - When asked to review a pull request, write the review comments in chat for a human to edit and post. Do not post them.
+
+
+## Project overview
+
+- **End goal:** A public website where users can search 3+ podcasts (200+ episodes total) and ask questions about them. Answers use retrieval-augmented generation (RAG) to point to the best episodes and exact moments with clickable timestamps and Gemini summaries.
+- **Not an agent:** This app uses single Gemini calls (for summaries) and bounded chat (for follow-up questions), not an autonomous agent loop.
+- **Four phases:**
+  - **Phase 0 (`phase_0_command_line_search/`):** Transcripts -> chunks -> embeddings -> command-line search (local ChromaDB).
+  - **Phase 1 (`phase_1_local_flask_app/`):** Local Flask JSON API (`/api/*`), static `public/` frontend, and Gemini RAG.
+  - **Phase 2 (`app/`):** Deploy to Google Cloud (Firebase Hosting, Cloud Functions, Firestore vector search, Vertex AI embeddings, Secret Manager) with cost safety (budget + kill switch) first.
+  - **Phase 3 (`app/`):** Scheduled pipeline to automatically ingest new episodes.
+- **Podcasts:** To be finalized from our Lab 0 proposals (3+ podcasts, 200+ episodes total, including at least one audio-only podcast transcribed with Whisper).
+
+## Data layout
+
+- **Committed:**
+  - `data/podcasts.json` — list of chosen podcasts and their RSS feeds
+  - `data/<podcast>/feed.xml`, `show.json`, `episodes.json` — feed metadata
+  - `data/<podcast>/transcripts/*.json` — unified timestamped transcripts (from VTT or Whisper)
+- **Gitignored:**
+  - `data/<podcast>/audio/*.mp3` — downloaded audio files
+  - `data/<podcast>/raw_transcripts/*.vtt` — raw VTT captions
+  - `data/<podcast>/chunks/{size}/*.json` — chunked transcripts
+  - `data/chromadb/` — local ChromaDB vector store
+
+## Code layout
+
+- **One folder per phase:** `phase_0_command_line_search/`, `phase_1_local_flask_app/`, `app/`.
+- **One script per stage (Phase 0):** `s1_discover.py`, `s2_download.py`, `s3_transcribe.py`, `s4_chunk.py`, `s5_index.py`, `s6_search.py`. Each stage reads the previous stage's output, writes its own, and skips work that is already done.
+- **Cloud cost safety:** Ask before anything that spends money or creates cloud resources.
