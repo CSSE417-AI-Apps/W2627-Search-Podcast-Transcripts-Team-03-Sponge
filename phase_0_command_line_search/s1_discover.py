@@ -1,18 +1,22 @@
-"""Step 1: download each podcast's RSS feed and pull out its show info.
+"""Step 1: download each podcast's RSS feed and pull out its show and episode info.
 
 For every podcast in data/podcasts.json this writes:
-    data/{folder_name}/feed.xml   the raw RSS feed (downloaded)
-    data/{folder_name}/show.json  title, description, image, link (parsed from feed.xml)
+    data/{folder_name}/feed.xml       the raw RSS feed (downloaded)
+    data/{folder_name}/show.json      title, description, image, link (parsed from feed.xml)
+    data/{folder_name}/episodes.json  one entry per episode, oldest first (parsed from feed.xml)
 
 Run from the repo root:
     python phase_0_command_line_search/s1_discover.py
 """
 
+import hashlib
 import html
 import json
 import re
 import urllib.request
 import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from datetime import timezone
 from pathlib import Path
 
 # Paths are relative to this file, so the script works no matter where it's run from.
@@ -26,6 +30,7 @@ TIMEOUT_SECONDS = 60
 
 # ElementTree writes namespaced tags as {namespace-url}tag, e.g. <itunes:image>.
 ITUNES_NS = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
+PODCAST_NS = "{https://podcastindex.org/namespace/1.0}"  # <podcast:transcript>
 
 
 # ---------- Step A: download feed.xml ----------
@@ -118,39 +123,155 @@ def write_json(data, path):
         f.write("\n")
 
 
-def write_show_json(name):
-    """Read data/{name}/feed.xml (no network) and write data/{name}/show.json."""
-    folder = DATA_DIR / name
-    feed_path = folder / "feed.xml"
+def load_channel(name):
+    """Parse data/{name}/feed.xml (no network) and return its <channel>, or None."""
+    feed_path = DATA_DIR / name / "feed.xml"
 
     # An empty feed.xml is the placeholder from `touch`: nothing to parse yet.
     if not feed_path.exists() or feed_path.stat().st_size == 0:
         print(f"[skip] {name}: no feed.xml to parse")
-        return
+        return None
 
     try:
         channel = ET.parse(feed_path).getroot().find("channel")
     except ET.ParseError as e:
         print(f"[fail] {name}: feed.xml is not valid XML: {e}")
-        return
+        return None
     if channel is None:
         print(f"[fail] {name}: feed.xml has no <channel> element")
-        return
+    return channel
 
+
+def write_show_json(name, channel):
+    """Write data/{name}/show.json from an already-parsed <channel>."""
     show = parse_show_info(channel)
-    show_path = folder / "show.json"
+    show_path = DATA_DIR / name / "show.json"
     write_json(show, show_path)
     print(f"[ok]   {name}: \"{show['title']}\" -> {show_path.relative_to(REPO_ROOT)}")
+
+
+# ---------- Step C: feed.xml -> episodes.json (no network) ----------
+
+def make_filename(guid):
+    """Return a short, stable, filesystem-safe name for an episode, derived from its guid."""
+    # Hashing means odd characters in a guid (/, :, spaces) can never reach a filename,
+    # and the same guid always gives the same name on every run.
+    return hashlib.blake2b(guid.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def parse_pub_date(text):
+    """Parse an RSS <pubDate> (RFC 2822) into a timezone-aware datetime, or None."""
+    if not text:
+        return None
+    try:
+        dt = parsedate_to_datetime(text.strip())
+    except (TypeError, ValueError):
+        return None
+    # A "-0000" offset parses as a naive datetime; treat it as UTC so every
+    # date can be compared with every other one when sorting.
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def parse_duration(text):
+    """Convert <itunes:duration> ("4239", "64:46" or "01:04:46") to whole seconds, or None."""
+    if not text or not text.strip():
+        return None
+    try:
+        seconds = 0
+        # "01:04:46" -> [1, 4, 46]: each step multiplies what came before by 60.
+        for part in text.strip().split(":"):
+            seconds = seconds * 60 + float(part)
+        return int(seconds)
+    except ValueError:
+        return None
+
+
+def find_vtt_url(item):
+    """Return the URL of the item's WebVTT transcript, or None if it has none."""
+    for transcript in item.findall(f"{PODCAST_NS}transcript"):
+        if transcript.get("type", "").strip().lower() == "text/vtt":
+            return transcript.get("url")
+    return None
+
+
+def parse_episode(item, guid, pub_date):
+    """Build the episodes.json dict for one <item>."""
+    enclosure = item.find("enclosure")  # the audio file
+    return {
+        "guid": guid,
+        "filename": make_filename(guid),
+        "title": (item.findtext("title") or "").strip(),
+        # The date as written in the feed's own timezone, e.g. "2026-12-10".
+        "date": pub_date.date().isoformat(),
+        "description": strip_html(item.findtext("description")),
+        "audio_url": enclosure.get("url") if enclosure is not None else None,
+        "audio_type": enclosure.get("type") if enclosure is not None else None,
+        "duration_seconds": parse_duration(item.findtext(f"{ITUNES_NS}duration")),
+        "vtt_url": find_vtt_url(item),
+    }
+
+
+def parse_episodes(channel, name):
+    """Return every episode in the <channel> as a dict, oldest first.
+
+    Skips trailers, and episodes with a missing or duplicate guid (with a warning).
+    """
+    episodes = []  # (pub_date, episode) pairs, so we can sort by the full timestamp
+    seen_guids = set()
+
+    for item in channel.findall("item"):
+        title = (item.findtext("title") or "").strip()
+
+        episode_type = (item.findtext(f"{ITUNES_NS}episodeType") or "").strip().lower()
+        if episode_type == "trailer":
+            continue  # skipped on purpose, so no warning
+
+        guid = (item.findtext("guid") or "").strip()
+        if not guid:
+            print(f"[warn] {name}: skipping episode with no guid: {title!r}")
+            continue
+        if guid in seen_guids:
+            # Feeds are newest first, so this keeps the newest copy.
+            print(f"[warn] {name}: skipping duplicate guid {guid!r}: {title!r}")
+            continue
+        seen_guids.add(guid)
+
+        # Skip rather than write a null date, so "date" is always a "YYYY-MM-DD" string.
+        pub_date = parse_pub_date(item.findtext("pubDate"))
+        if pub_date is None:
+            print(f"[warn] {name}: skipping episode with no valid pubDate: {title!r}")
+            continue
+        episodes.append((pub_date, parse_episode(item, guid, pub_date)))
+
+    # Sort by the full timestamp, not the date string, so two episodes on the same
+    # day stay in the right order.
+    episodes.sort(key=lambda pair: pair[0])
+    return [episode for _, episode in episodes]
+
+
+def write_episodes_json(name, channel):
+    """Write data/{name}/episodes.json from an already-parsed <channel>."""
+    episodes = parse_episodes(channel, name)
+    episodes_path = DATA_DIR / name / "episodes.json"
+    write_json(episodes, episodes_path)
+    print(f"[ok]   {name}: {len(episodes)} episodes -> {episodes_path.relative_to(REPO_ROOT)}")
 
 
 # ---------- Run all steps ----------
 
 def process_podcast(podcast):
-    """Run every step for one podcast: download feed.xml, then write show.json."""
+    """Run every step for one podcast: download feed.xml, then write show.json and episodes.json."""
     name = podcast["folder_name"]
     fetch_and_save_feed(name, podcast.get("feed_url", ""))
+
     # Runs even if the download failed, so an older feed.xml still gets parsed.
-    write_show_json(name)
+    channel = load_channel(name)
+    if channel is None:
+        return
+    write_show_json(name, channel)
+    write_episodes_json(name, channel)
 
 
 def main():
