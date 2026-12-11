@@ -1,0 +1,16 @@
+# Large or regenerable data (see CLAUDE.md "Data layout")
+data/*/audio/
+data/*/raw_transcripts/
+data/*/chunks/
+data/chromadb/
+*.part
+*.log
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

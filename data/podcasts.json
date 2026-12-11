@@ -1,5 +1,10 @@
 [
   {
+    "folder_name": "waveform",
+    "title": "Waveform: The MKBHD Podcast",
+    "feed_url": "https://feeds.megaphone.fm/STU4418364045"
+  },
+  {
     "folder_name": "tech-wont-save-us",
     "title": "Tech Won't Save Us",
     "feed_url": "https://rss.buzzsprout.com/1004689.rss"
